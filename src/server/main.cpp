@@ -1,7 +1,8 @@
+#include <coop/exit-hook.hpp>
+#include <coop/lock-guard.hpp>
 #include <coop/promise.hpp>
 #include <coop/runner.hpp>
 #include <coop/task-handle.hpp>
-#include <coop/task-injector.hpp>
 #include <coop/thread-event.hpp>
 
 #include "../common/payloader.hpp"
@@ -34,8 +35,7 @@ auto audio_codec   = AudioCodec::None;
 auto audio_bitrate = uint32_t(96); // kbps
 
 // coroutine runtime
-auto runner   = coop::Runner();
-auto injector = coop::TaskInjector(runner);
+auto runner = coop::Runner();
 
 // video
 auto output          = (const OutputInfo*)nullptr;
@@ -127,6 +127,18 @@ auto Client::on_received(PrependableBuffer buffer) -> coop::Async<bool> {
 auto tcp         = net::tcp::TCPServerBackend();
 auto client_data = (net::ClientData*)nullptr;
 
+// serializes stream sends, since video and audio share the payloader and the udp socket scratch buffers
+auto send_mutex = coop::Mutex();
+
+auto send_stream(const StreamId stream, const uint8_t flags, const uint64_t pts_us, const std::span<const std::byte> data) -> coop::Async<bool> {
+    auto lock = co_await coop::LockGuard::lock(send_mutex);
+    coop_ensure(client_data != nullptr, "no peer");
+    auto& client = *std::bit_cast<Client*>(client_data->data);
+    coop_unwrap(iovs, video_payloader.fragment(stream, flags, pts_us, data));
+    co_await client.udp.send_iovs(iovs, Payloader::iovs_per_datagram, client.endpoint);
+    co_return true;
+}
+
 auto audio_task_main() -> coop::Async<void> {
     auto audio_raw_queue     = Critical<std::vector<AudioChunk>>();
     auto audio_encoded_queue = std::vector<AudioChunk>();
@@ -175,14 +187,9 @@ loop:
             audio_encoder.feed(c.data, c.pts_us);
         }
         for(auto& p : audio_encoded_queue) {
-            if(client_data == nullptr) {
-                LOG_WARN(logger, "no peer");
+            if(!co_await send_stream(StreamId::Audio, 0, p.pts_us, p.data)) {
                 break;
             }
-            auto& client = *std::bit_cast<Client*>(client_data->data);
-
-            coop_unwrap(iovs, video_payloader.fragment(StreamId::Audio, 0, p.pts_us, p.data));
-            co_await client.udp.send_iovs(iovs, Payloader::iovs_per_datagram, client.endpoint);
         }
         audio_encoded_queue.clear();
     }
@@ -212,6 +219,8 @@ auto run_server() -> coop::Async<void> {
         if(ptr == nullptr) {
             co_return;
         }
+        // wait for the ongoing send, which refers to the client
+        auto lock   = co_await coop::LockGuard::lock(send_mutex);
         client_data = nullptr;
 
         auto& client = *std::bit_cast<Client*>(ptr);
@@ -231,6 +240,9 @@ auto run_server() -> coop::Async<void> {
         co_await client.on_received(std::move(buffer));
     };
     coop_ensure(co_await tcp.start(tcp_port));
+    co_await coop::on_exit([]() -> coop::Async<void> {
+        co_await tcp.shutdown();
+    });
 
     if(!video_capture.init_virtual_input()) {
         LOG_WARN(logger, "no virtual input devices available");
@@ -245,14 +257,6 @@ auto run_server() -> coop::Async<void> {
             .bitrate_kbps = video_bitrate,
             .gop          = output->refresh_mhz / keyframe_ms, // 1sec
             .vaapi_node   = vaapi_node,
-        },
-        [](const EncodedPacket& pkt) {
-            ensure(client_data != nullptr);
-            auto& client = *std::bit_cast<Client*>(client_data->data);
-
-            const auto flags = uint8_t(pkt.keyframe ? FragmentFlags::KeyFrame : 0);
-            unwrap(iovs, video_payloader.fragment(StreamId::Video, flags, pkt.pts_us, pkt.nal));
-            runner.await(client.udp.send_iovs(iovs, Payloader::iovs_per_datagram, client.endpoint));
         }));
 
     auto last_keyframe_us = uint64_t(0);
@@ -284,6 +288,16 @@ auto run_server() -> coop::Async<void> {
                                       data.dmabuf_offset, data.dmabuf_stride,
                                       frame.y_invert, frame.pts_us);
         } break;
+        }
+        auto pkt = EncodedPacket();
+        while(video_encoder.receive(pkt)) {
+            const auto flags = uint8_t(pkt.keyframe ? FragmentFlags::KeyFrame : 0);
+            if(!co_await send_stream(StreamId::Video, flags, pkt.pts_us, pkt.nal)) {
+                // drop the remaining packets
+                while(video_encoder.receive(pkt)) {
+                }
+                break;
+            }
         }
         co_return;
     };

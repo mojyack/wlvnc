@@ -1,6 +1,6 @@
-cutil https://github.com/mojyack/cutil.git d3c64048ac2635b231d6c733a5a15dae4e28b22d
+cutil https://github.com/mojyack/cutil.git ab03e4080027c9e0e07bd80137b57a6485513504
 cutil-macros https://github.com/mojyack/cutil-macros.git e3d95d06be45548f4bd5a195a6c9a54a7b24f072
-netprotocol https://github.com/mojyack/netprotocol.git b7129f7e79efee9dfb4d12006353338d3c70119c
-gawl https://github.com/mojyack/gawl.git 6f5d974840242292cde7121eb59ed91503f9b3e4
-towl https://github.com/mojyack/towl.git d203a82026ff35a9b8bb711b7183e5014aac3925
-serde https://github.com/mojyack/serde.git 10399308f8a38d97f7b489b5c980c81e6fe5d860
+netprotocol https://github.com/mojyack/netprotocol.git b09ff5be5ee22703a5ddb57391610857ef579cff
+gawl https://github.com/mojyack/gawl.git 75b3c3fa9dbdc1827c49eee8b95514517d50220d
+towl https://github.com/mojyack/towl.git 93b9e027117001ee32c9e6bd18e06cb8c3854080
+serde https://github.com/mojyack/serde.git a2c5fa4f3d5890216f0a1998b8ab46f431d28835

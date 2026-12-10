@@ -99,11 +99,11 @@ auto drm_to_av_fmt(const uint32_t fourcc) -> AVPixelFormat {
 struct VideoEncoder::Impl {
     // common for all paths
     Config             config;
-    OnPacket           on_packet;
     VideoCodec         codec_kind;
     const AVCodec*     codec;
     bool               use_vaapi;
     bool               force_keyframe = false;
+    uint64_t           last_pts_us    = 0; // fallback for packets without pts
     AutoAVCodecContext ctx;
     AutoAVPacket       pkt;
     AutoAVFrame        sw_frame; // YUV420P (sw) or NV12 staging (vaapi). Unused if dmabuf
@@ -135,7 +135,6 @@ struct VideoEncoder::Impl {
     auto init_sw(const Config& config) -> bool;
     auto init_vaapi(const Config& config) -> bool;
     auto build_filter_graph(int w, int h) -> bool;
-    auto drain_packets(uint64_t fallback_pts_us) -> bool;
 };
 
 auto VideoEncoder::Impl::init_sw(const Config& config) -> bool {
@@ -287,29 +286,8 @@ auto VideoEncoder::Impl::build_filter_graph(const int w, const int h) -> bool {
     return true;
 }
 
-auto VideoEncoder::Impl::drain_packets(const uint64_t fallback_pts_us) -> bool {
-    while(true) {
-        const auto rc = avcodec_receive_packet(ctx.get(), pkt.get());
-        if(rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
-            break;
-        }
-        ensure(rc >= 0, "avcodec_receive_packet: {}", av_err_str(rc));
-        const auto out = EncodedPacket{
-            .nal      = std::span<const std::byte>(reinterpret_cast<const std::byte*>(pkt->data), size_t(pkt->size)),
-            .pts_us   = pkt->pts >= 0 ? uint64_t(pkt->pts) : fallback_pts_us,
-            .keyframe = (pkt->flags & AV_PKT_FLAG_KEY) != 0,
-        };
-        if(on_packet) {
-            on_packet(out);
-        }
-        av_packet_unref(pkt.get());
-    }
-    return true;
-}
-
-auto VideoEncoder::init(const Config& config, OnPacket on_packet) -> bool {
+auto VideoEncoder::init(const Config& config) -> bool {
     impl->config     = config;
-    impl->on_packet  = std::move(on_packet);
     impl->codec_kind = config.codec;
     impl->use_vaapi  = config.vaapi_node != nullptr;
 
@@ -373,7 +351,8 @@ auto VideoEncoder::feed(const std::byte* const data, const uint32_t stride, cons
 
     const auto rc = avcodec_send_frame(impl->ctx.get(), encode_frame);
     ensure(rc >= 0, "avcodec_send_frame: {}", av_err_str(rc));
-    return impl->drain_packets(pts_us);
+    impl->last_pts_us = pts_us;
+    return true;
 }
 
 auto VideoEncoder::feed_dmabuf(const int fd, const uint32_t drm_fourcc, const uint64_t modifier,
@@ -478,22 +457,24 @@ auto VideoEncoder::feed_dmabuf(const int fd, const uint32_t drm_fourcc, const ui
     if(!impl->filtered) {
         impl->filtered.reset(av_frame_alloc());
     }
-    while(true) {
-        av_frame_unref(impl->filtered.get());
+    // scale_vaapi outputs one frame per input.
+    // only one frame can be sent per feed, since the caller drains packets after each feed.
+    av_frame_unref(impl->filtered.get());
+    {
         const auto rc = av_buffersink_get_frame(impl->fg_sink, impl->filtered.get());
         if(rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
-            break;
+            return true;
         }
         ensure(rc >= 0, "buffersink_get_frame: {}", av_err_str(rc));
-        impl->filtered->pts = pts_us;
-        if(impl->force_keyframe) {
-            impl->filtered->pict_type = AV_PICTURE_TYPE_I;
-            impl->force_keyframe      = false;
-        }
-        const auto src = avcodec_send_frame(impl->ctx.get(), impl->filtered.get());
-        ensure(src >= 0, "avcodec_send_frame(dmabuf): {}", av_err_str(src));
-        ensure(impl->drain_packets(pts_us));
     }
+    impl->filtered->pts = pts_us;
+    if(impl->force_keyframe) {
+        impl->filtered->pict_type = AV_PICTURE_TYPE_I;
+        impl->force_keyframe      = false;
+    }
+    const auto rc = avcodec_send_frame(impl->ctx.get(), impl->filtered.get());
+    ensure(rc >= 0, "avcodec_send_frame(dmabuf): {}", av_err_str(rc));
+    impl->last_pts_us = pts_us;
     return true;
 }
 
@@ -501,11 +482,26 @@ auto VideoEncoder::request_keyframe() -> void {
     impl->force_keyframe = true;
 }
 
-auto VideoEncoder::flush() -> void {
-    avcodec_send_frame(impl->ctx.get(), nullptr);
-    while(avcodec_receive_packet(impl->ctx.get(), impl->pkt.get()) >= 0) {
-        av_packet_unref(impl->pkt.get());
+auto VideoEncoder::receive(EncodedPacket& packet) -> bool {
+    av_packet_unref(impl->pkt.get());
+    const auto rc = avcodec_receive_packet(impl->ctx.get(), impl->pkt.get());
+    if(rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
+        return false;
     }
+    ensure(rc >= 0, "avcodec_receive_packet: {}", av_err_str(rc));
+    const auto& pkt = *impl->pkt;
+    packet          = EncodedPacket{
+        .nal      = std::span<const std::byte>(reinterpret_cast<const std::byte*>(pkt.data), size_t(pkt.size)),
+        .pts_us   = pkt.pts >= 0 ? uint64_t(pkt.pts) : impl->last_pts_us,
+        .keyframe = (pkt.flags & AV_PKT_FLAG_KEY) != 0,
+    };
+    return true;
+}
+
+auto VideoEncoder::flush() -> bool {
+    const auto rc = avcodec_send_frame(impl->ctx.get(), nullptr);
+    ensure(rc >= 0, "avcodec_send_frame(flush): {}", av_err_str(rc));
+    return true;
 }
 
 VideoEncoder::VideoEncoder()

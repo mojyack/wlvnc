@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cstring>
 #include <iostream>
 #include <print>
 #include <vector>
@@ -6,6 +7,7 @@
 #include <coop/io.hpp>
 #include <coop/promise.hpp>
 #include <coop/runner.hpp>
+#include <coop/single-event.hpp>
 #include <coop/task-handle.hpp>
 #include <coop/task-injector.hpp>
 
@@ -212,18 +214,34 @@ auto async_main() -> coop::Async<void> {
     std::flush(std::cout);
     auto input = std::string();
 loop:
-    coop_ensure(!(co_await coop::IOAWaiter(fileno(stdin), true, false)).error);
-    auto buf = std::array<char, 32>();
-    auto len = read(fileno(stdin), buf.data(), buf.size());
-    input += std::string_view(buf.data(), len);
-    if(input.back() == '\n') {
-        input.pop_back();
-        co_await handle_command(input);
-        input.clear();
-        std::print("> ");
-        std::flush(std::cout);
+    {
+        // error (POLLHUP) can be reported along with remaining data, let read() tell eof and errors
+        co_await coop::IOAWaiter(fileno(stdin), true, false);
+        auto buf = std::array<char, 32>();
+        auto len = read(fileno(stdin), buf.data(), buf.size());
+        if(len < 0) {
+            LOG_WARN(logger, "failed to read stdin, command input disabled: {}", std::strerror(errno));
+            goto no_input;
+        }
+        if(len == 0) {
+            LOG_INFO(logger, "stdin closed, command input disabled");
+            goto no_input;
+        }
+        input += std::string_view(buf.data(), len);
+        if(input.back() == '\n') {
+            input.pop_back();
+            co_await handle_command(input);
+            input.clear();
+            std::print("> ");
+            std::flush(std::cout);
+        }
     }
     goto loop;
+
+no_input:
+    // keep the locals alive, the other tasks refer to them
+    auto never = coop::SingleEvent();
+    co_await never;
 }
 } // namespace
 
